@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>App Cek Status Pesanan</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.tailwindcss.com" defer></script>
   <!-- XLSX dimuat hanya saat pengguna meminta ekspor agar startup lebih ringan. -->
 </head>
 <body class="bg-slate-100 min-h-screen flex flex-col font-sans">
@@ -432,6 +432,7 @@
 
     // Pencarian kata acak: setiap kata boleh muncul di posisi mana pun pada judul/barcode.
     function filterDanRenderLokal() {
+        pesananPage = 0;
         const filterNama = document.getElementById('filterPemesan').value;
         const rawSearch = document.getElementById('searchJudul').value.toLocaleLowerCase('id-ID').trim();
         const searchKeywords = rawSearch ? rawSearch.split(/\s+/).filter(Boolean) : [];
@@ -452,11 +453,15 @@
         setSearchLoading(false);
     }
 
+    let pesananPage = 0;
+    const PESANAN_PAGE_SIZE = 100;
     let refreshPesananInFlight = false;
     let refreshPesananAgain = false;
     async function loadRiwayatPesanan(forceRefresh = false) {
       const container = document.getElementById('listPesananContainer');
       const cacheKey = `data_pesanan_${currentUserRole}_${currentIdAkses}`;
+      const requestRole = currentUserRole;
+      const requestIdAkses = currentIdAkses;
 
       // Selalu tampilkan cache terlebih dahulu. Ini tidak bergantung pada getPemesan/GAS.
       if (!forceRefresh) {
@@ -489,6 +494,7 @@
           role: currentUserRole,
           id_akses: currentIdAkses
         });
+        if (cacheKey !== `data_pesanan_${currentUserRole}_${currentIdAkses}` || requestRole !== currentUserRole || requestIdAkses !== currentIdAkses) return;
         if (res && res.status === 'success' && Array.isArray(res.data)) {
           globalPesananData = res.data;
           rebuildSearchIndex();
@@ -693,7 +699,10 @@
       }
 
       let isOwner = currentUserRole.toLowerCase() === 'owner';
-      let isUser = currentUserRole.toLowerCase() === 'user'; 
+      let isUser = currentUserRole.toLowerCase() === 'user';
+      const totalPages = Math.max(1, Math.ceil(data.length / PESANAN_PAGE_SIZE));
+      pesananPage = Math.min(Math.max(0, pesananPage), totalPages - 1);
+      const pageData = data.slice(pesananPage * PESANAN_PAGE_SIZE, (pesananPage + 1) * PESANAN_PAGE_SIZE);
       
       let totalBrutto = 0, totalNetto = 0;
       let validItemCount = 0; 
@@ -739,7 +748,7 @@
               </thead>
               <tbody class="divide-y divide-gray-100">`;
 
-      data.forEach(item => {
+      pageData.forEach(item => {
         const colorDisc = item.disc > 0 ? "text-red-500" : "text-gray-400";
         let bgStatus = getStatusColor(item.status);
 
@@ -787,7 +796,7 @@
               </thead>
               <tbody class="divide-y divide-gray-100">`;
 
-      data.forEach(item => {
+      pageData.forEach(item => {
         const colorDisc = item.disc > 0 ? "text-red-500" : "text-gray-400";
         let bgStatus = getStatusColor(item.status);
 
@@ -829,7 +838,28 @@
       });
       html += `</tbody></table></div>`;
 
+      if (totalPages > 1) {
+        html += `
+          <div class="flex items-center justify-between gap-2 px-2 py-3 text-xs text-slate-600">
+            <span>Halaman ${pesananPage + 1} / ${totalPages} · ${data.length} pesanan</span>
+            <div class="flex gap-2">
+              <button type="button" onclick="changePesananPage(-1)" ${pesananPage === 0 ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-300 disabled:opacity-40">Sebelumnya</button>
+              <button type="button" onclick="changePesananPage(1)" ${pesananPage >= totalPages - 1 ? 'disabled' : ''} class="px-3 py-1.5 rounded-lg border border-slate-300 disabled:opacity-40">Berikutnya</button>
+            </div>
+          </div>`;
+      } else {
+        html += `<div class="px-2 py-2 text-[10px] text-slate-400">${data.length} pesanan</div>`;
+      }
       container.innerHTML = html;
+    }
+
+    function changePesananPage(delta) {
+      const totalPages = Math.max(1, Math.ceil(currentFilteredData.length / PESANAN_PAGE_SIZE));
+      const nextPage = pesananPage + Number(delta || 0);
+      if (nextPage < 0 || nextPage >= totalPages) return;
+      pesananPage = nextPage;
+      renderPesanan(currentFilteredData);
+      document.getElementById('listPesananContainer').scrollIntoView({behavior: 'smooth', block: 'start'});
     }
 
     function openLogoModal() { document.getElementById('logoModal').classList.remove('hidden'); document.getElementById('logoModal').classList.add('flex'); }
