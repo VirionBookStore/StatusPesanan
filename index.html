@@ -263,14 +263,14 @@
 
     const fmt = (num) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(num);
 
-    window.onload = function() {
+    // Script berada di akhir body, jadi inisialisasi langsung tanpa menunggu seluruh aset eksternal selesai.
+    (function initAppImmediately() {
       callGasApi('getAppConfig').then(res => { if(res && res.logoUrl) updateUICustomLogo(res.logoUrl); });
       const savedUser = localStorage.getItem('so_user_nama');
       const savedRole = localStorage.getItem('so_user_role');
       const savedIdAkses = localStorage.getItem('so_user_id_akses');
-      
       if (savedUser && savedRole) masukDashboard(savedUser, savedRole, savedIdAkses);
-    };
+    })();
 
     function handleLogin(event) {
       event.preventDefault();
@@ -369,6 +369,8 @@
 
     function loadDaftarPemesan() {
       // Jalur lokal dimulai langsung; jangan menunggu getPemesan dari GAS.
+      const requestRole = currentUserRole;
+      const requestIdAkses = currentIdAkses;
       const cachedPemesan = localStorage.getItem('cache_pemesan_' + currentUserRole);
       if (cachedPemesan) {
         try { renderPemesanOptions(JSON.parse(cachedPemesan)); } catch(e) {}
@@ -376,7 +378,8 @@
       loadRiwayatPesanan(false);
 
       // Refresh daftar pemesan berjalan di belakang layar.
-      callGasApi('getPemesan', { role: currentUserRole, id_akses: currentIdAkses }).then(res => {
+      callGasApi('getPemesan', { role: requestRole, id_akses: requestIdAkses }).then(res => {
+        if (requestRole !== currentUserRole || requestIdAkses !== currentIdAkses) return;
         if (res.status === 'success' && Array.isArray(res.data) && res.data.length > 0) {
           localStorage.setItem('cache_pemesan_' + currentUserRole, JSON.stringify(res.data));
           renderPemesanOptions(res.data);
