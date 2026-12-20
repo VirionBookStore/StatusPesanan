@@ -5,8 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>App Cek Status Pesanan</title>
   <script src="https://cdn.tailwindcss.com"></script>
-  <!-- Library untuk Export Excel -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <!-- XLSX dimuat hanya saat pengguna meminta ekspor agar startup lebih ringan. -->
 </head>
 <body class="bg-slate-100 min-h-screen flex flex-col font-sans">
 
@@ -160,18 +159,25 @@
     const STORE_NAME = 'cache_pesanan';
     const DB_VERSION = 1;
 
+    // Satu koneksi IndexedDB dipakai ulang; tidak membuka koneksi pada setiap baca/tulis.
+    let dbPromise = null;
     function openDB() {
-        return new Promise((resolve, reject) => {
+        if (dbPromise) return dbPromise;
+        dbPromise = new Promise((resolve, reject) => {
             const req = indexedDB.open(DB_NAME, DB_VERSION);
             req.onupgradeneeded = (e) => {
                 const db = e.target.result;
-                if (!db.objectStoreNames.contains(STORE_NAME)) {
-                    db.createObjectStore(STORE_NAME);
-                }
+                if (!db.objectStoreNames.contains(STORE_NAME)) db.createObjectStore(STORE_NAME);
             };
-            req.onsuccess = () => resolve(req.result);
-            req.onerror = () => reject(req.error);
+            req.onsuccess = () => {
+                const db = req.result;
+                db.onversionchange = () => { db.close(); dbPromise = null; };
+                resolve(db);
+            };
+            req.onerror = () => { dbPromise = null; reject(req.error); };
+            req.onblocked = () => console.warn('IndexedDB upgrade menunggu tab aplikasi lain ditutup.');
         });
+        return dbPromise;
     }
 
     async function setCache(key, data) {
@@ -179,10 +185,10 @@
             const db = await openDB();
             return new Promise((resolve, reject) => {
                 const tx = db.transaction(STORE_NAME, 'readwrite');
-                const store = tx.objectStore(STORE_NAME);
-                store.put(data, key);
+                tx.objectStore(STORE_NAME).put(data, key);
                 tx.oncomplete = () => resolve();
                 tx.onerror = () => reject(tx.error);
+                tx.onabort = () => reject(tx.error || new Error('Transaksi IndexedDB dibatalkan'));
             });
         } catch(e) { console.error('IDB Set Error:', e); }
     }
@@ -190,14 +196,29 @@
     async function getCache(key) {
         try {
             const db = await openDB();
-            return new Promise((resolve, reject) => {
+            return await new Promise((resolve, reject) => {
                 const tx = db.transaction(STORE_NAME, 'readonly');
-                const store = tx.objectStore(STORE_NAME);
-                const req = store.get(key);
+                const req = tx.objectStore(STORE_NAME).get(key);
                 req.onsuccess = () => resolve(req.result);
                 req.onerror = () => reject(req.error);
             });
-        } catch(e) { return null; }
+        } catch(e) { console.warn('IDB Get Error:', e); return null; }
+    }
+
+    // Library Excel hanya diunduh ketika tombol ekspor/bagikan benar-benar digunakan.
+    let xlsxLoadPromise = null;
+    function ensureXLSXLoaded() {
+        if (window.XLSX) return Promise.resolve(window.XLSX);
+        if (xlsxLoadPromise) return xlsxLoadPromise;
+        xlsxLoadPromise = new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            script.src = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
+            script.async = true;
+            script.onload = () => window.XLSX ? resolve(window.XLSX) : reject(new Error('Library Excel gagal dimuat.'));
+            script.onerror = () => { xlsxLoadPromise = null; reject(new Error('Tidak dapat mengunduh library Excel. Periksa koneksi internet.')); };
+            document.head.appendChild(script);
+        });
+        return xlsxLoadPromise;
     }
 
     // Fungsi untuk mendeteksi apakah dibuka dari dalam APK (WebView) atau Browser Web
@@ -347,31 +368,37 @@
     }
 
     function loadDaftarPemesan() {
+      // Jalur lokal dimulai langsung; jangan menunggu getPemesan dari GAS.
       const cachedPemesan = localStorage.getItem('cache_pemesan_' + currentUserRole);
       if (cachedPemesan) {
         try { renderPemesanOptions(JSON.parse(cachedPemesan)); } catch(e) {}
       }
+      loadRiwayatPesanan(false);
 
+      // Refresh daftar pemesan berjalan di belakang layar.
       callGasApi('getPemesan', { role: currentUserRole, id_akses: currentIdAkses }).then(res => {
-        if (res.status === 'success' && res.data.length > 0) {
+        if (res.status === 'success' && Array.isArray(res.data) && res.data.length > 0) {
           localStorage.setItem('cache_pemesan_' + currentUserRole, JSON.stringify(res.data));
           renderPemesanOptions(res.data);
         }
-      });
+      }).catch(err => console.warn('Gagal memperbarui daftar pemesan:', err));
     }
 
     function renderPemesanOptions(data) {
+      if (!Array.isArray(data)) return;
       const select = document.getElementById('filterPemesan');
       const currentSelected = select.value;
       let options = `<option value="semua">Semua Pemesan</option>`;
-      data.forEach(nama => { options += `<option value="${nama}">${nama}</option>`; });
       select.innerHTML = options;
-      
-      if (currentSelected && currentSelected !== "semua") {
-        select.value = currentSelected;
-      }
-      
-      loadRiwayatPesanan(false);
+      data.forEach(nama => {
+        const safeNama = String(nama == null ? '' : nama);
+        const option = document.createElement('option');
+        option.value = safeNama;
+        option.textContent = safeNama;
+        select.appendChild(option);
+      });
+      if (currentSelected && currentSelected !== 'semua') select.value = currentSelected;
+      // Tidak memanggil loadRiwayatPesanan di sini: cache pesanan dimuat independen.
     }
 
     // === PENCARIAN RESPONSIF: INDEX TEKS SEKALI, FILTER CEPAT SAAT MENGETIK ===
@@ -425,50 +452,65 @@
         setSearchLoading(false);
     }
 
+    let refreshPesananInFlight = false;
+    let refreshPesananAgain = false;
     async function loadRiwayatPesanan(forceRefresh = false) {
       const container = document.getElementById('listPesananContainer');
       const cacheKey = `data_pesanan_${currentUserRole}_${currentIdAkses}`;
 
-      // JIKA TIDAK DITEKAN TOMBOL UPDATE DB
+      // Selalu tampilkan cache terlebih dahulu. Ini tidak bergantung pada getPemesan/GAS.
       if (!forceRefresh) {
         const cachedData = await getCache(cacheKey);
-        
-        // JIKA DATA LOKAL ADA -> LANGSUNG TAMPILKAN DAN BERHENTI (TIDAK HUBUNGI SERVER)
-        if (cachedData && cachedData.length > 0) {
+        // Cegah hasil baca cache lama menimpa sesi akun yang sudah berubah.
+        if (cacheKey !== `data_pesanan_${currentUserRole}_${currentIdAkses}`) return;
+        if (Array.isArray(cachedData) && cachedData.length > 0) {
           globalPesananData = cachedData;
-            rebuildSearchIndex();
+          rebuildSearchIndex();
           filterDanRenderLokal();
-          return; // <--- INI KUNCINYA AGAR LOADING AWAL SANGAT CEPAT
-        } else {
-          container.innerHTML = `<div class="text-center text-slate-400 text-xs py-8">Database kosong, mengambil data dari server...</div>`;
+        } else if (!globalPesananData.length) {
+          container.innerHTML = `<div class="text-center text-slate-400 text-xs py-8">Database lokal kosong, mengambil data terbaru...</div>`;
         }
-      } 
-      // JIKA TOMBOL UPDATE DB DITEKAN
-      else {
-        container.innerHTML = `<div class="text-center text-emerald-600 font-bold text-xs py-8">Mengupdate database dari server (Mohon Tunggu)...</div>`;
+      } else if (globalPesananData.length) {
+        // Jangan kosongkan layar saat pengguna meminta pembaruan manual.
+        container.insertAdjacentHTML('afterbegin', '<div id="syncNotice" class="text-center text-emerald-600 text-xs py-1">Memperbarui database...</div>');
+      } else {
+        container.innerHTML = `<div class="text-center text-emerald-600 text-xs py-8">Mengambil data terbaru...</div>`;
       }
 
-      // HUBUNGI GOOGLE SHEETS JIKA DIPERLUKAN (UPDATE DB / AWAL KALI BUKA)
-      callGasApi('getPesanan', { 
-          namaPemesan: "semua", 
+      // Hindari request berulang yang saling menimpa.
+      if (refreshPesananInFlight) {
+        if (forceRefresh) refreshPesananAgain = true;
+        return;
+      }
+      refreshPesananInFlight = true;
+      try {
+        const res = await callGasApi('getPesanan', {
+          namaPemesan: "semua",
           role: currentUserRole,
           id_akses: currentIdAkses
-      }).then(async res => {
-        if (res.status === 'success') {
-            globalPesananData = res.data;
-            rebuildSearchIndex(); 
-            await setCache(cacheKey, res.data); // Simpan ke IndexedDB
-            filterDanRenderLokal();
-        } else {
-            const cachedData = await getCache(cacheKey);
-            if (!cachedData) {
-                container.innerHTML = `<div class="text-center text-rose-500 text-xs py-3">Gagal memuat data dari server.</div>`;
-            } else {
-                alert("Gagal update dari server: " + res.message);
-                filterDanRenderLokal(); // Tetap render data lokal jika server gagal
-            }
+        });
+        if (res && res.status === 'success' && Array.isArray(res.data)) {
+          globalPesananData = res.data;
+          rebuildSearchIndex();
+          await setCache(cacheKey, res.data);
+          filterDanRenderLokal();
+        } else if (!globalPesananData.length) {
+          container.innerHTML = `<div class="text-center text-rose-500 text-xs py-3">Gagal memuat data dari server. Silakan coba Update DB.</div>`;
+        } else if (forceRefresh) {
+          alert("Gagal update dari server: " + (res && res.message ? res.message : 'Koneksi gagal'));
         }
-      });
+      } catch (err) {
+        console.error('Refresh pesanan gagal:', err);
+        if (!globalPesananData.length) container.innerHTML = `<div class="text-center text-rose-500 text-xs py-3">Tidak dapat terhubung ke server dan cache lokal belum tersedia.</div>`;
+      } finally {
+        refreshPesananInFlight = false;
+        const notice = document.getElementById('syncNotice');
+        if (notice) notice.remove();
+        if (refreshPesananAgain) {
+          refreshPesananAgain = false;
+          loadRiwayatPesanan(true);
+        }
+      }
     }
 
     // =========================================================================
@@ -485,11 +527,12 @@
     }
 
     // 1. Fungsi Download Excel untuk Browser Web
-    function exportToExcelWeb() {
+    async function exportToExcelWeb() {
         if (!currentFilteredData || currentFilteredData.length === 0) {
             alert("Tidak ada data untuk di-export!");
             return;
         }
+        try { await ensureXLSXLoaded(); } catch(e) { alert(e.message); return; }
         
         let isUser = currentUserRole.toLowerCase() === 'user';
         let exportData = currentFilteredData.map((item, index) => {
@@ -546,6 +589,7 @@
         });
 
         try {
+            await ensureXLSXLoaded();
             const ws = XLSX.utils.json_to_sheet(exportData);
             const wb = XLSX.utils.book_new();
             XLSX.utils.book_append_sheet(wb, ws, "Data Pesanan");
